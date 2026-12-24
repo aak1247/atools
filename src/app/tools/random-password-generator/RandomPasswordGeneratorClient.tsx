@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import ToolPageLayout from "../../../components/ToolPageLayout";
 import { useOptionalToolConfig } from "../../../components/ToolConfigProvider";
 
@@ -17,15 +17,25 @@ type Settings = {
   saveHistory: boolean;
 };
 
+type GeneratedPassword = {
+  password: string;
+  // log10(charset size ^ length). Kept in log space because the value overflows doubles for long passwords.
+  log10SearchSpace: number;
+};
+
 type HistoryItem = {
   id: string;
   password: string;
   createdAt: number;
 };
 
-const STORAGE_SETTINGS_KEY = "atools.random-password-generator.settings.v1";
+const STORAGE_SETTINGS_KEY = "atools.random-password-generator.settings.v2";
+// Settings saved before the default count changed from 10 to 1. Read once for migration, then dropped.
+const LEGACY_STORAGE_SETTINGS_KEY = "atools.random-password-generator.settings.v1";
+const LEGACY_DEFAULT_COUNT = 10;
 const STORAGE_HISTORY_KEY = "atools.random-password-generator.history.v1";
 const MAX_HISTORY_ITEMS = 500;
+const COPY_FEEDBACK_MS = 2000;
 
 const LOWERCASE = "abcdefghijklmnopqrstuvwxyz";
 const UPPERCASE = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
@@ -33,12 +43,26 @@ const DIGITS = "0123456789";
 const SYMBOLS = "!@#$%^&*()-_=+[]{};:,.<>/?~`|\\'\"";
 const AMBIGUOUS = "O0Il1";
 
+const DEFAULT_SETTINGS: Settings = {
+  length: 16,
+  count: 1,
+  lowercase: true,
+  uppercase: true,
+  digits: true,
+  symbols: false,
+  customChars: "",
+  excludeChars: "",
+  excludeAmbiguous: true,
+  saveHistory: true,
+};
+
 const clampInt = (value: number, min: number, max: number) =>
   Math.min(max, Math.max(min, Math.trunc(value)));
 
 const ERR_EMPTY_CHARSET = "ERR_EMPTY_CHARSET";
 const ERR_CHARSET_TOO_LARGE = "ERR_CHARSET_TOO_LARGE";
 const ERR_NO_AVAILABLE_CHARS = "ERR_NO_AVAILABLE_CHARS";
+const ERR_COPY_FAILED = "ERR_COPY_FAILED";
 
 const randomUint32 = () => {
   const buf = new Uint32Array(1);
@@ -108,6 +132,104 @@ function formatTime(ts: number, locale: string) {
   }
 }
 
+// Crack time model: offline brute force against a fast hash at 10^10 guesses per second (the
+// assumption zxcvbn uses). The attacker knows the length and charset and needs half of the
+// search space on average.
+const LOG10_GUESSES_PER_SECOND = 10;
+const SECONDS_PER_YEAR = 365.25 * 24 * 60 * 60;
+
+type DurationUnit = "second" | "minute" | "hour" | "day" | "year";
+
+const SECONDS_PER_UNIT: Record<DurationUnit, number> = {
+  second: 1,
+  minute: 60,
+  hour: 3600,
+  day: 86400,
+  year: SECONDS_PER_YEAR,
+};
+// Units below a year; each one is used up to the size of the next
+const SUB_YEAR_UNITS: DurationUnit[] = ["second", "minute", "hour", "day"];
+// Only used when the browser cannot format units through Intl
+const UNIT_SHORT: Record<DurationUnit, string> = {
+  second: "s",
+  minute: "min",
+  hour: "h",
+  day: "d",
+  year: "y",
+};
+
+const formatCount = (value: number, locale: string, unit?: DurationUnit) => {
+  const digits = value < 100 ? { maximumFractionDigits: 1 } : { maximumSignificantDigits: 3 };
+  const number = new Intl.NumberFormat(locale, digits).format(value);
+  if (!unit) return number;
+  try {
+    return new Intl.NumberFormat(locale, { style: "unit", unit, unitDisplay: "long", ...digits }).format(
+      value,
+    );
+  } catch {
+    return `${number} ${UNIT_SHORT[unit]}`;
+  }
+};
+
+// Turns a duration given as log10(seconds) into a localized string. Returns null when it is under a second.
+const formatCrackDuration = (
+  log10Seconds: number,
+  ui: RandomPasswordGeneratorUi,
+  locale: string,
+): string | null => {
+  if (log10Seconds < 0) return null;
+
+  for (let i = 0; i < SUB_YEAR_UNITS.length; i += 1) {
+    const unit = SUB_YEAR_UNITS[i]!;
+    const limit = SECONDS_PER_UNIT[SUB_YEAR_UNITS[i + 1] ?? "year"];
+    if (log10Seconds < Math.log10(limit)) {
+      return formatCount(10 ** log10Seconds / SECONDS_PER_UNIT[unit], locale, unit);
+    }
+  }
+
+  const log10Years = log10Seconds - Math.log10(SECONDS_PER_YEAR);
+  const scales = ui.crackYearScales;
+  const index = scales.reduce((found, item, i) => (log10Years >= item.exp ? i : found), -1);
+  if (index < 0) return formatCount(10 ** log10Years, locale, "year");
+  // A scale runs up to the next one; past the largest one switch to scientific notation
+  const scale = scales[index]!;
+  const upperExp = scales[index + 1]?.exp ?? scale.exp + 3;
+  if (log10Years < upperExp) {
+    return `${formatCount(10 ** (log10Years - scale.exp), locale)} ${scale.label}`;
+  }
+  let exp = Math.floor(log10Years);
+  let mantissa = 10 ** (log10Years - exp);
+  if (mantissa >= 9.95) {
+    exp += 1;
+    mantissa = 1;
+  }
+  return ui.crackSciYears.replace("{m}", formatCount(mantissa, locale)).replace("{e}", String(exp));
+};
+
+const writeClipboard = async (text: string) => {
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return;
+    } catch {
+      // Permission denied or not a secure context: fall through to the legacy path
+    }
+  }
+
+  const activeElement = document.activeElement;
+  const textarea = document.createElement("textarea");
+  textarea.value = text;
+  textarea.setAttribute("readonly", "");
+  textarea.style.position = "fixed";
+  textarea.style.opacity = "0";
+  document.body.appendChild(textarea);
+  textarea.select();
+  const copied = document.execCommand("copy");
+  document.body.removeChild(textarea);
+  if (activeElement instanceof HTMLElement) activeElement.focus();
+  if (!copied) throw new Error(ERR_COPY_FAILED);
+};
+
 const DEFAULT_UI = {
   length: "长度",
   count: "数量",
@@ -129,10 +251,24 @@ const DEFAULT_UI = {
   emptyHistory: "暂无历史记录",
   clearHistory: "清空历史",
   copy: "复制",
+  copied: "已复制",
+  copyFailed: "复制失败",
   remove: "删除",
   charsetSize: "字符集数量",
   charsetPreview: "预览",
   note: "提示：保存的密码存储在浏览器 localStorage；清除浏览器数据即可移除。",
+  crackTimeValue: "预计破解：约 {value}",
+  crackTimeInstant: "预计破解：瞬间",
+  // Years from 10^exp are shown as "<value> <label>" (e.g. 3.2 万年) up to the next scale
+  crackYearScales: [
+    { exp: 4, label: "万年" },
+    { exp: 8, label: "亿年" },
+    { exp: 12, label: "万亿年" },
+    { exp: 16, label: "亿亿年" },
+  ],
+  crackSciYears: "{m} × 10^{e} 年",
+  crackNote:
+    "预计破解时间按离线暴力破解估算：假设攻击者已知密码长度和字符集，每秒可尝试 10^10 次，平均需要遍历一半的搜索空间。",
   errCharsetConfigInvalid: "字符集配置有误",
   errGenerateFailed: "生成失败",
   errEmptyCharset: "字符集为空，无法生成密码",
@@ -141,6 +277,77 @@ const DEFAULT_UI = {
 } as const;
 
 type RandomPasswordGeneratorUi = typeof DEFAULT_UI;
+
+type CopyState = "idle" | "copied" | "failed";
+
+function CopyButton({
+  state,
+  label,
+  copiedLabel,
+  failedLabel,
+  onClick,
+  disabled,
+  className,
+}: {
+  state: CopyState;
+  label: string;
+  copiedLabel: string;
+  failedLabel: string;
+  onClick: () => void;
+  disabled?: boolean;
+  className?: string;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      disabled={disabled}
+      aria-live="polite"
+      className={`${className ?? ""} font-semibold transition disabled:opacity-50 disabled:hover:bg-transparent ${
+        state === "failed"
+          ? "bg-rose-50 text-rose-700"
+          : state === "copied"
+            ? "bg-emerald-50 text-emerald-700"
+            : "text-slate-700 hover:bg-slate-100"
+      }`}
+    >
+      {state === "failed" ? failedLabel : state === "copied" ? copiedLabel : label}
+    </button>
+  );
+}
+
+const readStoredSettings = (key: string): Settings | null => {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as unknown;
+    if (!isObjectRecord(parsed)) return null;
+
+    return {
+      length: typeof parsed.length === "number" ? parsed.length : DEFAULT_SETTINGS.length,
+      count: typeof parsed.count === "number" ? parsed.count : DEFAULT_SETTINGS.count,
+      lowercase:
+        typeof parsed.lowercase === "boolean" ? parsed.lowercase : DEFAULT_SETTINGS.lowercase,
+      uppercase:
+        typeof parsed.uppercase === "boolean" ? parsed.uppercase : DEFAULT_SETTINGS.uppercase,
+      digits: typeof parsed.digits === "boolean" ? parsed.digits : DEFAULT_SETTINGS.digits,
+      symbols: typeof parsed.symbols === "boolean" ? parsed.symbols : DEFAULT_SETTINGS.symbols,
+      customChars:
+        typeof parsed.customChars === "string" ? parsed.customChars : DEFAULT_SETTINGS.customChars,
+      excludeChars:
+        typeof parsed.excludeChars === "string" ? parsed.excludeChars : DEFAULT_SETTINGS.excludeChars,
+      excludeAmbiguous:
+        typeof parsed.excludeAmbiguous === "boolean"
+          ? parsed.excludeAmbiguous
+          : DEFAULT_SETTINGS.excludeAmbiguous,
+      saveHistory:
+        typeof parsed.saveHistory === "boolean" ? parsed.saveHistory : DEFAULT_SETTINGS.saveHistory,
+    };
+  } catch {
+    localStorage.removeItem(key);
+    return null;
+  }
+};
 
 export default function RandomPasswordGeneratorClient() {
   const config = useOptionalToolConfig("random-password-generator");
@@ -161,54 +368,17 @@ export default function RandomPasswordGeneratorClient() {
     [ui.errCharsetTooLarge, ui.errEmptyCharset, ui.errGenerateFailed, ui.errNoAvailableChars],
   );
 
-  const defaultSettings: Settings = useMemo(
-    () => ({
-      length: 16,
-      count: 10,
-      lowercase: true,
-      uppercase: true,
-      digits: true,
-      symbols: false,
-      customChars: "",
-      excludeChars: "",
-      excludeAmbiguous: true,
-      saveHistory: true,
-    }),
-    [],
-  );
-
   const [settings, setSettings] = useState<Settings>(() => {
-    if (typeof window === "undefined") return defaultSettings;
-    try {
-      const raw = localStorage.getItem(STORAGE_SETTINGS_KEY);
-      if (!raw) return defaultSettings;
-      const parsed = JSON.parse(raw) as unknown;
-      if (!isObjectRecord(parsed)) return defaultSettings;
+    if (typeof window === "undefined") return DEFAULT_SETTINGS;
+    const stored = readStoredSettings(STORAGE_SETTINGS_KEY);
+    if (stored) return stored;
 
-      return {
-        length: typeof parsed.length === "number" ? parsed.length : defaultSettings.length,
-        count: typeof parsed.count === "number" ? parsed.count : defaultSettings.count,
-        lowercase:
-          typeof parsed.lowercase === "boolean" ? parsed.lowercase : defaultSettings.lowercase,
-        uppercase:
-          typeof parsed.uppercase === "boolean" ? parsed.uppercase : defaultSettings.uppercase,
-        digits: typeof parsed.digits === "boolean" ? parsed.digits : defaultSettings.digits,
-        symbols: typeof parsed.symbols === "boolean" ? parsed.symbols : defaultSettings.symbols,
-        customChars:
-          typeof parsed.customChars === "string" ? parsed.customChars : defaultSettings.customChars,
-        excludeChars:
-          typeof parsed.excludeChars === "string" ? parsed.excludeChars : defaultSettings.excludeChars,
-        excludeAmbiguous:
-          typeof parsed.excludeAmbiguous === "boolean"
-            ? parsed.excludeAmbiguous
-            : defaultSettings.excludeAmbiguous,
-        saveHistory:
-          typeof parsed.saveHistory === "boolean" ? parsed.saveHistory : defaultSettings.saveHistory,
-      };
-    } catch {
-      localStorage.removeItem(STORAGE_SETTINGS_KEY);
-      return defaultSettings;
-    }
+    const legacy = readStoredSettings(LEGACY_STORAGE_SETTINGS_KEY);
+    if (!legacy) return DEFAULT_SETTINGS;
+    // Only visitors who still have the old default move to the new one; a count they chose is kept
+    return legacy.count === LEGACY_DEFAULT_COUNT
+      ? { ...legacy, count: DEFAULT_SETTINGS.count }
+      : legacy;
   });
 
   const {
@@ -224,7 +394,7 @@ export default function RandomPasswordGeneratorClient() {
     saveHistory,
   } = settings;
 
-  const [passwords, setPasswords] = useState<string[]>([]);
+  const [results, setResults] = useState<GeneratedPassword[]>([]);
   const [history, setHistory] = useState<HistoryItem[]>(() => {
     if (typeof window === "undefined") return [];
     try {
@@ -249,14 +419,26 @@ export default function RandomPasswordGeneratorClient() {
     }
   });
   const [error, setError] = useState<string | null>(null);
+  const [copyFeedback, setCopyFeedback] = useState<{ key: string; state: CopyState } | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     localStorage.setItem(STORAGE_SETTINGS_KEY, JSON.stringify(settings));
   }, [settings]);
 
   useEffect(() => {
+    localStorage.removeItem(LEGACY_STORAGE_SETTINGS_KEY);
+  }, []);
+
+  useEffect(() => {
     localStorage.setItem(STORAGE_HISTORY_KEY, JSON.stringify(history));
   }, [history]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   const settingsForCharset = useMemo<Settings>(
     () => settings,
@@ -278,10 +460,25 @@ export default function RandomPasswordGeneratorClient() {
     }
   }, [localizeError, settingsForCharset, ui.errCharsetConfigInvalid]);
 
-  const resultText = useMemo(() => passwords.join("\n"), [passwords]);
+  const resultText = useMemo(() => results.map((item) => item.password).join("\n"), [results]);
+
+  // Every password of a batch is drawn from the same charset, so they share one estimate
+  const crackTimeText = (() => {
+    if (results.length === 0) return null;
+    const duration = formatCrackDuration(
+      results[0]!.log10SearchSpace - Math.log10(2) - LOG10_GUESSES_PER_SECOND,
+      ui,
+      locale,
+    );
+    return duration ? ui.crackTimeValue.replace("{value}", duration) : ui.crackTimeInstant;
+  })();
+
+  const copyStateOf = (key: string): CopyState =>
+    copyFeedback?.key === key ? copyFeedback.state : "idle";
 
   const generate = () => {
     setError(null);
+    setCopyFeedback(null);
     try {
       const safeLength = clampInt(length, 1, 256);
       const safeCount = clampInt(count, 1, 200);
@@ -293,36 +490,44 @@ export default function RandomPasswordGeneratorClient() {
       };
 
       const charset = buildCharset(normalizedSettings);
-      const next = Array.from({ length: safeCount }, () => generatePassword(safeLength, charset));
-      setPasswords(next);
+      const log10SearchSpace = safeLength * Math.log10(charset.length);
+      const next = Array.from({ length: safeCount }, () => ({
+        password: generatePassword(safeLength, charset),
+        log10SearchSpace,
+      }));
+      setResults(next);
 
       if (saveHistory) {
         const now = Date.now();
-        const entries: HistoryItem[] = next.map((password) => ({
+        const entries: HistoryItem[] = next.map((item) => ({
           id: safeId(),
-          password,
+          password: item.password,
           createdAt: now,
         }));
         setHistory((prev) => [...entries, ...prev].slice(0, MAX_HISTORY_ITEMS));
       }
     } catch (e) {
-      setPasswords([]);
+      setResults([]);
       setError(localizeError(e));
     }
   };
 
-  const copyAll = async () => {
-    if (!resultText.trim()) return;
-    await navigator.clipboard.writeText(resultText);
-  };
-
-  const copyOne = async (text: string) => {
-    await navigator.clipboard.writeText(text);
+  const copyText = async (key: string, text: string) => {
+    let state: CopyState = "copied";
+    try {
+      await writeClipboard(text);
+    } catch {
+      state = "failed";
+    }
+    if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
+    setCopyFeedback({ key, state });
+    copyTimerRef.current = window.setTimeout(() => setCopyFeedback(null), COPY_FEEDBACK_MS);
   };
 
   const clearResult = () => {
-    setPasswords([]);
+    setResults([]);
     setError(null);
+    setCopyFeedback(null);
   };
 
   const clearHistory = () => {
@@ -491,14 +696,15 @@ export default function RandomPasswordGeneratorClient() {
             >
               {ui.generate}
             </button>
-            <button
-              type="button"
-              onClick={copyAll}
-              disabled={passwords.length === 0}
-              className="rounded-2xl px-5 py-2.5 text-sm font-semibold text-slate-700 transition hover:bg-slate-100 disabled:opacity-50 disabled:hover:bg-transparent active:scale-[0.99]"
-            >
-              {ui.copyAll}
-            </button>
+            <CopyButton
+              state={copyStateOf("all")}
+              label={ui.copyAll}
+              copiedLabel={ui.copied}
+              failedLabel={ui.copyFailed}
+              onClick={() => copyText("all", resultText)}
+              disabled={results.length === 0}
+              className="rounded-2xl px-5 py-2.5 text-sm active:scale-[0.99]"
+            />
             <button
               type="button"
               onClick={clearResult}
@@ -520,14 +726,15 @@ export default function RandomPasswordGeneratorClient() {
         <div className="glass-card rounded-3xl p-6 shadow-2xl ring-1 ring-black/5">
           <div className="flex items-center justify-between gap-3">
             <div className="text-sm font-semibold text-slate-900">{ui.result}</div>
-            <button
-              type="button"
-              onClick={copyAll}
-              disabled={passwords.length === 0}
-              className="rounded-xl px-3 py-1.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-100 disabled:opacity-50 disabled:hover:bg-transparent"
-            >
-              {ui.copyAll}
-            </button>
+            <CopyButton
+              state={copyStateOf("all")}
+              label={ui.copyAll}
+              copiedLabel={ui.copied}
+              failedLabel={ui.copyFailed}
+              onClick={() => copyText("all", resultText)}
+              disabled={results.length === 0}
+              className="rounded-xl px-3 py-1.5 text-xs"
+            />
           </div>
 
           <div className="mt-3">
@@ -540,24 +747,32 @@ export default function RandomPasswordGeneratorClient() {
             />
           </div>
 
-          {passwords.length > 0 && (
+          {results.length > 0 && (
             <div className="mt-4 space-y-2">
-              {passwords.map((pw, idx) => (
+              {results.map((item, idx) => (
                 <div
-                  key={`${idx}-${pw}`}
+                  key={`${idx}-${item.password}`}
                   className="flex items-center justify-between gap-3 rounded-2xl bg-white/70 px-3 py-2 ring-1 ring-black/5"
                 >
-                  <div className="min-w-0 font-mono text-sm text-slate-900 break-all">{pw}</div>
-                  <button
-                    type="button"
-                    onClick={() => copyOne(pw)}
-                    className="shrink-0 rounded-xl px-3 py-1.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-100"
-                  >
-                    {ui.copy}
-                  </button>
+                  <div className="min-w-0">
+                    <div className="font-mono text-sm text-slate-900 break-all">{item.password}</div>
+                    <div className="mt-1 text-xs text-slate-500">{crackTimeText}</div>
+                  </div>
+                  <CopyButton
+                    state={copyStateOf(`result:${idx}`)}
+                    label={ui.copy}
+                    copiedLabel={ui.copied}
+                    failedLabel={ui.copyFailed}
+                    onClick={() => copyText(`result:${idx}`, item.password)}
+                    className="shrink-0 rounded-xl px-3 py-1.5 text-xs"
+                  />
                 </div>
               ))}
             </div>
+          )}
+
+          {results.length > 0 && (
+            <p className="mt-3 text-xs text-slate-500">{ui.crackNote}</p>
           )}
         </div>
       </div>
@@ -599,13 +814,14 @@ export default function RandomPasswordGeneratorClient() {
                 </div>
 
                 <div className="flex shrink-0 items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => copyOne(item.password)}
-                    className="rounded-xl px-3 py-1.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-100"
-                  >
-                    {ui.copy}
-                  </button>
+                  <CopyButton
+                    state={copyStateOf(`history:${item.id}`)}
+                    label={ui.copy}
+                    copiedLabel={ui.copied}
+                    failedLabel={ui.copyFailed}
+                    onClick={() => copyText(`history:${item.id}`, item.password)}
+                    className="rounded-xl px-3 py-1.5 text-xs"
+                  />
                   <button
                     type="button"
                     onClick={() => removeHistoryItem(item.id)}

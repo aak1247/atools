@@ -1,8 +1,8 @@
 {
   "name": "Free Online Random Password Generator - ATools",
   "shortName": "Password Generator",
-  "description": "Free online random password generator: configure length, character sets, excluded characters, and quantity. Saves generated passwords to local history (password + time).",
-  "seoDescription": "The ultimate free online Random Password Generator — ATools (Pure Tools). Generate cryptographically secure passwords locally in your browser (Web Crypto), with configurable length, quantity, character sets (lower/upper/digits/symbols), and excluded characters. Results are easy to copy, and generated passwords are automatically saved to localStorage with timestamps for convenient history review. No uploads, no tracking — everything runs locally for privacy.",
+  "description": "Free online random password generator: configure length, character sets, excluded characters, and quantity. Shows the estimated time to crack each password and saves generated passwords to local history (password + time).",
+  "seoDescription": "The ultimate free online Random Password Generator — ATools (Pure Tools). Generate cryptographically secure passwords locally in your browser (Web Crypto), with configurable length, quantity, character sets (lower/upper/digits/symbols), and excluded characters. Results are easy to copy and come with an estimated time to crack (assuming an offline attack at 10^10 guesses per second), and generated passwords are automatically saved to localStorage with timestamps for convenient history review. No uploads, no tracking — everything runs locally for privacy.",
   "category": "Crypto Tools",
   "lang": "en-US",
   "ui": {
@@ -34,7 +34,20 @@
     "errGenerateFailed": "Generation failed",
     "errEmptyCharset": "Charset is empty; cannot generate password",
     "errCharsetTooLarge": "Charset is too large; cannot generate",
-    "errNoAvailableChars": "No available characters: choose at least one charset or reduce exclusions"
+    "errNoAvailableChars": "No available characters: choose at least one charset or reduce exclusions",
+    "copied": "Copied",
+    "copyFailed": "Copy failed",
+    "crackTimeValue": "Time to crack: ~{value}",
+    "crackTimeInstant": "Time to crack: Instantly",
+    "crackYearScales": [
+      { "exp": 6, "label": "million years" },
+      { "exp": 9, "label": "billion years" },
+      { "exp": 12, "label": "trillion years" },
+      { "exp": 15, "label": "quadrillion years" },
+      { "exp": 18, "label": "quintillion years" }
+    ],
+    "crackSciYears": "{m} × 10^{e} years",
+    "crackNote": "Time to crack assumes an offline brute-force attack: the attacker knows the password length and character set, tries 10^10 guesses per second and needs half of the search space on average."
   },
   "keywords": [
     "free online password generator",
@@ -42,6 +55,7 @@
     "strong password generator",
     "secure password generator",
     "exclude characters",
+    "password crack time estimate",
     "localStorage password history",
     "ATools",
     "Pure Tools"
