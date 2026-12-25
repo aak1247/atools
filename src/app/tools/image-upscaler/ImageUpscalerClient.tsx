@@ -2,8 +2,8 @@
 
 import type { ChangeEvent } from "react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import NextImage from "next/image";
 import ToolPageLayout from "../../../components/ToolPageLayout";
+import ZoomableImage from "../../../components/ZoomableImage";
 import { getRealCUGANBaseURL } from "../../../lib/r2-assets";
 import {
   checkWebGPUSupport,
@@ -949,14 +949,7 @@ function Inner({ ui }: { ui: Ui }) {
                 <div className="text-sm font-semibold text-slate-900">{ui.original}</div>
                 <div className="relative mt-3 aspect-square overflow-hidden rounded-2xl bg-slate-50 ring-1 ring-slate-200">
                   {origUrl ? (
-                    <NextImage
-                      src={origUrl}
-                      alt={ui.original}
-                      fill
-                      sizes="(max-width: 768px) 50vw, 25vw"
-                      className="object-contain"
-                      unoptimized
-                    />
+                    <ZoomableImage src={origUrl} alt={ui.original} className="h-full w-full" imgClassName="h-full w-full object-contain" />
                   ) : error ? (
                     <div className="grid h-full place-items-center p-4 text-center text-xs text-rose-600">{error}</div>
                   ) : (
@@ -968,14 +961,7 @@ function Inner({ ui }: { ui: Ui }) {
                 <div className="text-sm font-semibold text-slate-900">{ui.output}</div>
                 <div className="relative mt-3 aspect-square overflow-hidden rounded-2xl bg-slate-50 ring-1 ring-slate-200">
                   {downloadUrl ? (
-                    <NextImage
-                      src={downloadUrl}
-                      alt={ui.output}
-                      fill
-                      sizes="(max-width: 768px) 50vw, 25vw"
-                      className="object-contain"
-                      unoptimized
-                    />
+                    <ZoomableImage src={downloadUrl} alt={ui.output} className="h-full w-full" imgClassName="h-full w-full object-contain" />
                   ) : (
                     <div className="grid h-full place-items-center text-xs text-slate-400">{ui.empty}</div>
                   )}
