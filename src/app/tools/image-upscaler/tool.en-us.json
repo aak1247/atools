@@ -22,6 +22,8 @@
     "replace": "Click to replace image",
     "clear": "Clear",
     "dropReplaceHint": "Drag and drop a new image here to replace directly",
+    "clientBooting": "Loading resources — uploading and processing will be ready in a moment…",
+    "errUnsupportedImage": "Could not read this image — the format may be unsupported (e.g. HEIC photos from an iPhone). Please use a common format like JPG / PNG / WebP.",
     "mode": "Engine mode",
     "modeGPU": "GPU Fast Upscale (Recommended · WebGPU/WebGL2)",
     "modeRealCugan": "RealCUGAN (Deep AI)",
