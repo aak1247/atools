@@ -26,6 +26,8 @@ type Ui = {
   replace: string;
   clear: string;
   dropReplaceHint: string;
+  clientBooting: string;
+  errUnsupportedImage: string;
   mode: string;
   modeGPU: string;
   modeRealCugan: string;
@@ -74,6 +76,9 @@ const DEFAULT_UI: Ui = {
   replace: "点击替换图片",
   clear: "清空",
   dropReplaceHint: "支持拖拽新图片到此区域直接替换",
+  clientBooting: "资源加载中，上传与处理功能即将就绪…",
+  errUnsupportedImage:
+    "无法读取这张图片：格式可能不受支持（例如 iPhone 的 HEIC 照片）。请改用 JPG / PNG / WebP 等常见格式。",
   mode: "引擎模式",
   modeGPU: "GPU 极速超分（推荐·WebGPU/WebGL2）",
   modeRealCugan: "RealCUGAN（AI深度超分）",
@@ -280,6 +285,13 @@ export default function ImageUpscalerClient() {
 function Inner({ ui }: { ui: Ui }) {
   const inputRef = useRef<HTMLInputElement>(null);
   const outCanvasRef = useRef<HTMLCanvasElement>(null);
+  // 静态导出的页面在水合完成前控件无法响应，挂载后立即解除禁用态
+  const [isClientReady, setIsClientReady] = useState(false);
+  const pickSeqRef = useRef(0);
+
+  useEffect(() => {
+    setIsClientReady(true);
+  }, []);
 
   const [file, setFile] = useState<File | null>(null);
   const [origUrl, setOrigUrl] = useState<string | null>(null);
@@ -397,6 +409,21 @@ function Inner({ ui }: { ui: Ui }) {
     setProgressPct(null);
     setEtaSeconds(null);
     setOutSize(null);
+
+    // 解码通过后才替换状态：失败时保留原图与原状态，避免出现破损预览或误导性的“可处理”按钮
+    const seq = (pickSeqRef.current += 1);
+    let bmp: ImageBitmap;
+    try {
+      bmp = await fileToImageBitmap(f);
+    } catch {
+      if (seq === pickSeqRef.current) setError(ui.errUnsupportedImage);
+      return;
+    }
+    if (seq !== pickSeqRef.current) {
+      bmp.close();
+      return;
+    }
+
     if (downloadUrl) URL.revokeObjectURL(downloadUrl);
     setDownloadUrl(null);
     setDownloadName("upscaled.png");
@@ -405,15 +432,8 @@ function Inner({ ui }: { ui: Ui }) {
     const url = URL.createObjectURL(f);
     setOrigUrl(url);
     setFile(f);
-    setOrigSize(null);
-
-    try {
-      const bmp = await fileToImageBitmap(f);
-      setOrigSize({ w: bmp.width, h: bmp.height });
-      bmp.close();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Failed to read image");
-    }
+    setOrigSize({ w: bmp.width, h: bmp.height });
+    bmp.close();
   };
 
   const clear = () => {
@@ -725,23 +745,35 @@ function Inner({ ui }: { ui: Ui }) {
             onDragLeave={handleDragLeave}
           >
             <div className="flex flex-wrap items-center gap-2">
-              <input ref={inputRef} type="file" accept="image/*" className="hidden" onChange={onChange} />
+              <input
+                ref={inputRef}
+                type="file"
+                accept="image/png,image/jpeg,image/webp,image/gif,image/bmp,image/avif,.png,.jpg,.jpeg,.webp,.gif,.bmp,.avif"
+                className="hidden"
+                onChange={onChange}
+              />
               <button
                 type="button"
                 onClick={openFilePicker}
-                className="rounded-xl bg-slate-900 px-4 py-2 text-sm font-semibold text-white shadow-sm hover:bg-slate-800"
+                disabled={!isClientReady}
+                className="rounded-xl bg-slate-900 px-4 py-2 text-sm font-semibold text-white shadow-sm hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 {file ? ui.replace : ui.pick}
               </button>
               <button
                 type="button"
                 onClick={clear}
-                className="rounded-xl bg-white px-4 py-2 text-sm font-semibold text-slate-900 ring-1 ring-slate-200 hover:bg-slate-50"
+                disabled={!isClientReady}
+                className="rounded-xl bg-white px-4 py-2 text-sm font-semibold text-slate-900 ring-1 ring-slate-200 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 {ui.clear}
               </button>
             </div>
-            <div className="mt-2 text-[11px] text-slate-500">{ui.dropReplaceHint}</div>
+            {!isClientReady ? (
+              <div className="mt-2 text-[11px] text-amber-600">{ui.clientBooting}</div>
+            ) : (
+              <div className="mt-2 text-[11px] text-slate-500">{ui.dropReplaceHint}</div>
+            )}
 
             {fileInfo ? <div className="mt-3 text-xs text-slate-600">{fileInfo}</div> : null}
 
@@ -925,6 +957,8 @@ function Inner({ ui }: { ui: Ui }) {
                       className="object-contain"
                       unoptimized
                     />
+                  ) : error ? (
+                    <div className="grid h-full place-items-center p-4 text-center text-xs text-rose-600">{error}</div>
                   ) : (
                     <div className="grid h-full place-items-center text-xs text-slate-400">-</div>
                   )}

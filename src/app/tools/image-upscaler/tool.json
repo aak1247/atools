@@ -24,6 +24,8 @@
     "replace": "点击替换图片",
     "clear": "清空",
     "dropReplaceHint": "支持拖拽新图片到此区域直接替换",
+    "clientBooting": "资源加载中，上传与处理功能即将就绪…",
+    "errUnsupportedImage": "无法读取这张图片：格式可能不受支持（例如 iPhone 的 HEIC 照片）。请改用 JPG / PNG / WebP 等常见格式。",
     "mode": "引擎模式",
     "modeGPU": "GPU 极速超分（推荐·WebGPU/WebGL2）",
     "modeRealCugan": "RealCUGAN（AI深度超分）",
