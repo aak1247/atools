@@ -350,12 +350,22 @@ function Inner({ ui }: { ui: Ui }) {
     };
   }, []);
 
+  // 仅在组件卸载时回收 blob URL。依赖变化时不能 revoke：处理完成后 downloadUrl 更新会触发
+  // cleanup，若把当时的 origUrl 一并回收，灯箱用该 URL 新建 <img> 将加载失败（黑屏）。
+  // 运行期的 URL 替换由 pick()/clear() 各自负责 revoke，这里只兜底卸载场景。
+  const objectUrlsRef = useRef<{ origUrl: string | null; downloadUrl: string | null }>({ origUrl: null, downloadUrl: null });
+
+  useEffect(() => {
+    objectUrlsRef.current = { origUrl, downloadUrl };
+  }, [downloadUrl, origUrl]);
+
   useEffect(() => {
     return () => {
+      const { origUrl, downloadUrl } = objectUrlsRef.current;
       if (origUrl) URL.revokeObjectURL(origUrl);
       if (downloadUrl) URL.revokeObjectURL(downloadUrl);
     };
-  }, [downloadUrl, origUrl]);
+  }, []);
 
   const realcuganSupport = useMemo(() => {
     if (!hasThreadsSupport()) {
